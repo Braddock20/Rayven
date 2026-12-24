@@ -13,28 +13,48 @@ export class TelegramWorkerPool {
       telegram:new TelegramMusic({apiId:env.TELEGRAM_API_ID,apiHash:env.TELEGRAM_API_HASH,session,botUsername:this.bots[0],timeoutMs,maxAudioBytes,workerId:index}),
       queues:new Map(this.bots.map(bot=>[bot,new SerialQueue(maxPending)]))
     }));
-    console.log(`[pool] Providers in priority order: ${this.bots.map(b=>`@${b}`).join(" -> ")}`);
-    console.log(`[pool] ${this.workers.length} Telegram account worker(s); each account has one isolated queue per bot conversation.`);
+    console.log(`[pool] Cooperative providers in priority order: ${this.bots.map(b=>`@${b}`).join(" -> ")}`);
+    console.log(`[pool] ${this.workers.length} Telegram account worker(s); every provider has an independent conversation lane.`);
   }
   chooseWorker(bot) {
-    const candidates=this.workers;
-    return [...candidates].sort((a,b)=>a.queues.get(bot).pending-b.queues.get(bot).pending||a.id-b.id)[0];
+    return [...this.workers].sort((a,b)=>a.queues.get(bot).pending-b.queues.get(bot).pending||a.id-b.id)[0];
+  }
+  runProvider(bot,task,onQueued=()=>{}) {
+    const worker=this.chooseWorker(bot), queue=worker.queues.get(bot);
+    return queue.run(()=>task(worker),onQueued);
   }
   async retrieve(track,onStage=()=>{},onQueued=()=>{}) {
-    const failures=[];
-    for (const bot of this.bots) {
-      const worker=this.chooseWorker(bot), queue=worker.queues.get(bot);
-      try {
-        onStage("searching");
-        console.log(`[pool] Trying provider @${bot} on worker ${worker.id+1}.`);
-        const result=await queue.run(()=>worker.telegram.retrieve(track,onStage,bot),onQueued);
-        return {...result,provider:bot};
-      } catch(error) {
-        failures.push({bot,error:error?.message||String(error)});
-        console.warn(`[pool] Provider @${bot} failed; falling back.`,error?.message||error);
-      }
+    const attempts=this.bots.map((bot,index)=>this.runProvider(bot,async worker=>{
+      if(index) await new Promise(resolve=>setTimeout(resolve,index*120));
+      console.log(`[pool] Cooperative search ${index+1}/${this.bots.length}: @${bot} on worker ${worker.id+1}.`);
+      onStage(`searching_${bot}`);
+      const result=await worker.telegram.retrieve(track,stage=>onStage(`${stage}_${bot}`),bot);
+      return {...result,provider:bot};
+    },info=>onQueued({provider:bot,...info})));
+    // Every provider starts work for the same job. The first validated audio wins;
+    // remaining providers continue safely to finish their own chat transaction.
+    try {
+      const winner=await Promise.any(attempts);
+      console.log(`[pool] Job won by @${winner.provider} (worker ${winner.workerId+1}); other provider attempts are draining independently.`);
+      return winner;
+    } catch(error) {
+      const reasons=(error.errors||[]).map((e,i)=>`@${this.bots[i]}: ${e?.message||e}`).join(" | ");
+      throw new Error(`All cooperative providers failed: ${reasons}`);
     }
-    throw new Error(`All retrieval bots failed: ${failures.map(f=>`@${f.bot}: ${f.error}`).join(" | ")}`);
+  }
+  async searchFallback(query,{timeoutMs=18000}={}) {
+    const attempts=this.bots.map((bot,index)=>this.runProvider(bot,worker=>{
+      console.log(`[pool] Search fan-out ${index+1}/${this.bots.length}: @${bot}.`);
+      return worker.telegram.searchResults(query,bot,timeoutMs);
+    }));
+    const settled=await Promise.allSettled(attempts);
+    const results=[];
+    settled.forEach((item,index)=>{
+      if(item.status==="fulfilled") results.push(...item.value);
+      else console.warn(`[pool] Search provider @${this.bots[index]} failed: ${item.reason?.message||item.reason}`);
+    });
+    const seen=new Set();
+    return results.filter(item=>{const key=`${item.title}|${item.artist}`.toLowerCase();if(seen.has(key))return false;seen.add(key);return true;});
   }
   copyToSavedMessages(workerId,buffer,filename,caption) {
     const worker=this.workers[Number(workerId)];
@@ -52,7 +72,8 @@ export class TelegramWorkerPool {
       const queues=[...w.queues.values()], active=queues.reduce((n,q)=>n+(q.stats.active||0),0), waiting=queues.reduce((n,q)=>n+(q.stats.waiting||0),0);
       return {worker:w.id+1,connected:Boolean(w.telegram.client?.connected),active,waiting,pending:active+waiting,providers:Object.fromEntries([...w.queues].map(([bot,q])=>[bot,q.stats]))};
     });
-    return {bots:this.bots,workers,workerCount:this.workers.length,providerCount:this.bots.length,active:workers.reduce((n,w)=>n+w.active,0),waiting:workers.reduce((n,w)=>n+w.waiting,0),pending:workers.reduce((n,w)=>n+w.pending,0)};
+    const providers=this.bots.map(bot=>({bot,active:workers.reduce((n,w)=>n+(w.providers[bot]?.active||0),0),waiting:workers.reduce((n,w)=>n+(w.providers[bot]?.waiting||0),0),pending:workers.reduce((n,w)=>n+(w.providers[bot]?.pending||0),0)}));
+    return {bots:this.bots,providers,workers,workerCount:this.workers.length,providerCount:this.bots.length,active:workers.reduce((n,w)=>n+w.active,0),waiting:workers.reduce((n,w)=>n+w.waiting,0),pending:workers.reduce((n,w)=>n+w.pending,0)};
   }
   async close(){await Promise.allSettled(this.workers.map(w=>w.telegram.close()));}
 }
