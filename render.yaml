@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: auren-music-api-lite
+    name: auren-music-api
     runtime: node
     plan: starter
     buildCommand: npm install
@@ -17,15 +17,15 @@ services:
         sync: false
       - key: TELEGRAM_BOT_USERNAME
         value: SaveZu_bot
-      - key: MAX_CONCURRENT_RETRIEVALS
-        value: "1"
       - key: MAX_QUEUE_SIZE
-        value: "8"
+        value: "100"
       - key: REQUEST_TIMEOUT_MS
-        value: "120000"
+        value: "150000"
       - key: MAX_AUDIO_MB
         value: "35"
       - key: DOWNLOAD_TTL_MS
         value: "900000"
+      - key: LITTERBOX_EXPIRY
+        value: "24h"
       - key: CORS_ORIGIN
         value: "*"
