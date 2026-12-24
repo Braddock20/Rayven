@@ -9,7 +9,8 @@
   "scripts": {
     "start": "node src/server.js",
     "login": "node scripts/login.js",
-    "check": "node --check src/server.js && node --check src/telegram.js && node --check src/deezer.js"
+    "check": "node --check src/server.js && node --check src/telegram.js && node --check src/deezer.js && node --check src/matching.js",
+    "test": "node --test"
   },
   "dependencies": {
     "express": "^4.21.2",
