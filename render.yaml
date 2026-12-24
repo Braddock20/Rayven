@@ -18,7 +18,9 @@ services:
       - key: TELEGRAM_SESSIONS
         sync: false
       - key: TELEGRAM_BOT_USERNAME
-        value: SaveZu_bot
+        value: all_music_deezer_bot
+      - key: TELEGRAM_BOTS
+        sync: false
       - key: MAX_QUEUE_SIZE
         value: "100"
       - key: REQUEST_TIMEOUT_MS
