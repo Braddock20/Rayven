@@ -25,3 +25,5 @@ services:
         value: "120000"
       - key: MAX_AUDIO_MB
         value: "35"
+      - key: DOWNLOAD_TTL_MS
+        value: "900000"
