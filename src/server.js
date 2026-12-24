@@ -48,18 +48,24 @@ app.get("/health", async (_req, res) => {
     service: "auren-music-api",
     telegram: connected ? "connected" : "not-connected",
     connectedWorkers: connected,
-    retrievalModel: "isolated-telegram-worker-pool",
+    retrievalModel: "cooperative-parallel-provider-fanout",
     workers: telegram.stats,
     activeTemporaryDownloads: [...jobs.values()].filter(j => j.buffer).length
   });
 });
 
 app.get("/api/v1/search", async (req, res, next) => {
+  const q = String(req.query.q || "").trim();
+  if (!q) return res.status(400).json({ error: "Query parameter q is required." });
+  let deezerResults = [];
+  let deezerError = null;
+  try { deezerResults = await searchTracks(q, Number(req.query.limit || 15)); }
+  catch (error) { deezerError = error.message || "Deezer search failed."; }
+  if (deezerResults.length) return res.json({ query:q, source:"deezer", results:deezerResults, fallbackUsed:false, providers:telegram.bots });
   try {
-    const q = String(req.query.q || "").trim();
-    if (!q) return res.status(400).json({ error: "Query parameter q is required." });
-    res.json({ query: q, results: await searchTracks(q, Number(req.query.limit || 15)) });
-  } catch (error) { next(error); }
+    const botResults = await telegram.searchFallback(q, {timeoutMs:Number(process.env.BOT_SEARCH_TIMEOUT_MS || 18000)});
+    return res.json({query:q,source:"telegram",results:botResults,fallbackUsed:true,deezerError,providers:telegram.bots});
+  } catch (error) { return res.json({query:q,source:"telegram",results:[],fallbackUsed:true,deezerError,searchError:error.message||"Telegram provider search failed.",providers:telegram.bots}); }
 });
 app.get("/api/v1/suggest", async (req, res, next) => {
   try {
@@ -104,7 +110,7 @@ function startJob(track, req) {
   const urls = jobUrls(req, id);
   const job = {
     id, track: { title: track.title, artist: track.artist },
-    status: "queued", stage: "queued", queuePosition: null,
+    status: "queued", stage: "queued", queuePosition: null, providerAttempts: telegram.bots.map(bot=>({bot,status:"scheduled"})),
     createdAt: Date.now(), startedAt: null, completedAt: null,
     buffer: null, filename: null, mimeType: null, workerId: null, provider: null,
     externalUrl: null, externalExpiry: null, externalUploadError: null,
@@ -114,7 +120,10 @@ function startJob(track, req) {
   jobs.set(id, job);
 
   telegram.retrieve(job.track, stage => {
+    if (job.status === "completed" || job.status === "failed") return;
     job.stage = stage;
+    const activeBot=String(stage).match(/_(all_music_deezer_bot|SaveZu_bot|DeezerMusicBot)$/i)?.[1];
+    if(activeBot) { const attempt=job.providerAttempts.find(p=>p.bot.toLowerCase()===activeBot.toLowerCase()); if(attempt) attempt.status="searching"; }
     if (stage !== "queued") {
       job.status = "processing";
       if (!job.startedAt) job.startedAt = Date.now();
@@ -124,6 +133,7 @@ function startJob(track, req) {
       job.buffer = audio.buffer;
       job.workerId = audio.workerId;
       job.provider = audio.provider || null;
+      job.providerAttempts = job.providerAttempts.map(p=>({...p,status:p.bot===job.provider?"won":p.status==="searching"?"running":"scheduled"}));
       job.filename = audio.filename;
       job.mimeType = audio.mimeType;
       job.status = "completed";
@@ -155,13 +165,14 @@ function startJob(track, req) {
     .catch(error => {
       job.status = "failed"; job.stage = "failed";
       job.error = error.message || "Retrieval failed.";
+      job.providerAttempts = job.providerAttempts.map(p=>({...p,status:p.status==="won"?"won":"failed"}));
       job.expiresAt = Date.now() + 300000;
       console.error(`[job ${id}]`, job.error);
     });
 
   return {
     jobId: id, status: job.status, title: job.track.title, artist: job.track.artist,
-    ...urls, workers: telegram.stats,
+    ...urls, workers: telegram.stats, providerAttempts: job.providerAttempts,
     note: `Requests are accepted concurrently across ${telegram.stats.workerCount} isolated Telegram worker(s). Configure a different Telegram account/session for each worker to increase parallel Telegram retrieval.`
   };
 }
@@ -186,6 +197,7 @@ app.get("/api/v1/jobs/:id", (req, res) => {
     filename: job.filename,
     mimeType: job.mimeType,
     provider: job.provider,
+    providerAttempts: job.providerAttempts,
     sizeBytes: job.buffer?.length || null,
     createdAt: new Date(job.createdAt).toISOString(),
     completedAt: job.completedAt ? new Date(job.completedAt).toISOString() : null,
