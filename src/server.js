@@ -51,7 +51,7 @@ app.get("/health", async (_req, res) => {
     ok: true,
     service: "auren-music-api",
     telegram: connected ? "connected" : "not-connected",
-    retrievalModel: "single-chat-safe-queue",
+    retrievalModel: "single-chat-safe-queue-fast-delivery",
     queue: queue.stats,
     activeTemporaryDownloads: [...jobs.values()].filter(j => j.buffer).length
   });
@@ -120,6 +120,8 @@ function startJob(track, req) {
     externalUrl: null,
     externalExpiry: null,
     externalUploadError: null,
+    externalUploadStatus: "not_started",
+    savedMessageStatus: "not_started",
     error: null,
     expiresAt: null,
     ...urls
@@ -137,22 +139,35 @@ function startJob(track, req) {
       job.filename = audio.filename;
       job.mimeType = audio.mimeType;
 
-      // Keep the service's own short-lived URL as a reliable fallback, while
-      // also publishing a fast temporary public link through Litterbox.
-      job.stage = "uploading_temporary_link";
-      try {
-        const hosted = await uploadTemporary(job.buffer, job.filename, job.mimeType, process.env.LITTERBOX_EXPIRY || "24h");
-        job.externalUrl = hosted.url;
-        job.externalExpiry = hosted.expiresIn;
-      } catch (error) {
-        job.externalUploadError = error.message || "Temporary host upload failed.";
-        console.error(`[delivery] Litterbox upload failed for job ${id}:`, job.externalUploadError);
-      }
-
+      // Fast path: make the service URL usable immediately. Do not wait for
+      // Saved Messages or a third-party host before releasing the audio.
       job.status = "completed";
-      job.stage = job.externalUrl ? "ready" : "ready_internal_link";
+      job.stage = "audio_ready";
       job.completedAt = Date.now();
       job.expiresAt = Date.now() + ttlMs;
+      job.externalUploadStatus = "uploading";
+      job.savedMessageStatus = "sending";
+      console.log(`[delivery] Job ${id} is downloadable now (${job.buffer.length} bytes).`);
+
+      // Side effects run in parallel and never hold up the requester.
+      const background = [
+        uploadTemporary(job.buffer, job.filename, job.mimeType, process.env.LITTERBOX_EXPIRY || "24h")
+          .then(hosted => {
+            job.externalUrl = hosted.url;
+            job.externalExpiry = hosted.expiresIn;
+            job.externalUploadStatus = "ready";
+            console.log(`[delivery] Temporary public URL ready for ${id}.`);
+          })
+          .catch(error => {
+            job.externalUploadStatus = "failed";
+            job.externalUploadError = error.message || "Temporary host upload failed.";
+            console.error(`[delivery] Litterbox upload failed for job ${id}:`, job.externalUploadError);
+          }),
+        telegram.copyToSavedMessages(job.buffer, job.filename, `${job.track.title} — ${job.track.artist}\nAuren Music API`)
+          .then(() => { job.savedMessageStatus = "sent"; console.log(`[delivery] Saved Messages copy sent for ${id}.`); })
+          .catch(error => { job.savedMessageStatus = "failed"; console.error(`[delivery] Saved Messages copy failed for ${id}:`, error?.message || error); })
+      ];
+      Promise.allSettled(background).catch(() => {});
     } catch (error) {
       job.status = "failed";
       job.stage = "failed";
@@ -193,6 +208,8 @@ app.get("/api/v1/jobs/:id", (req, res) => {
     publicDownloadUrl: job.externalUrl,
     publicLinkExpiresIn: job.externalExpiry,
     publicUploadError: job.externalUploadError,
+    publicUploadStatus: job.externalUploadStatus,
+    savedMessageStatus: job.savedMessageStatus,
     filename: job.filename,
     mimeType: job.mimeType,
     sizeBytes: job.buffer?.length || null,
@@ -205,7 +222,7 @@ app.get("/api/v1/jobs/:id", (req, res) => {
 app.get("/api/v1/download/:id", (req, res) => {
   const job = jobs.get(req.params.id);
   if (!job) return res.status(404).json({ error: "Download not found or expired." });
-  if (job.status !== "completed" || !job.buffer) {
+  if (!job.buffer) {
     return res.status(409).json({ error: "Audio is not ready yet.", status: job.status, stage: job.stage });
   }
   if (job.expiresAt && Date.now() > job.expiresAt) {
