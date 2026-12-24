@@ -1,4 +1,4 @@
-# Auren Music API v5
+# Auren Music API v6 — Fast Handoff
 
 A Node.js service for Deezer discovery and Telegram-based retrieval, with temporary public audio delivery through Litterbox.
 
@@ -8,8 +8,8 @@ A Node.js service for Deezer discovery and Telegram-based retrieval, with tempor
 2. The API immediately creates a job and returns `jobId`, `statusUrl`, and the service's `downloadUrl`.
 3. The Telegram worker sends **only the selected track title + artist** to `@SaveZu_bot`.
 4. It inspects the result buttons and chooses the strongest confident title-and-artist match. It does not blindly choose `#1`; if no confident match exists, it fails safely.
-5. It downloads the audio and sends a copy to the Telegram account's Saved Messages.
-6. It uploads the audio buffer to Litterbox and returns a public temporary URL (24 hours by default). The API's own in-memory download URL remains as a fallback for 15 minutes by default.
+5. As soon as the audio buffer arrives, the API marks the job ready and exposes its own in-memory download URL immediately.
+6. Saved Messages delivery and the Litterbox public mirror run in parallel in the background. Neither delays the requester's first download link. The Litterbox URL is added to job status as soon as the upload finishes (24 hours by default).
 
 Litterbox's temporary hosting supports 1h, 12h, 24h, and 72h expiry choices. The API uses 24h by default. If Litterbox is unavailable, retrieval still completes and the service download URL remains available.
 
@@ -49,7 +49,7 @@ Poll the returned `statusUrl` until `status` is `completed`. The completed job r
 - `downloadUrl`: service fallback URL, valid for `DOWNLOAD_TTL_MS` (15 minutes by default).
 - `filename`, `mimeType`, and `sizeBytes`.
 
-The dashboard displays job progress, public links, copy-link controls, and an audio player. Each retrieval has its own job card and polling loop.
+The dashboard displays job progress and exposes the instant service download link as soon as audio arrives. It continues checking briefly for the optional Litterbox mirror, then displays its public URL when ready. Each retrieval has its own job card and polling loop.
 
 ## Setup
 
