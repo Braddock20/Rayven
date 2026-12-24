@@ -2,7 +2,7 @@ import { TelegramClient, Api } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import { bestButton, flattenButtons, parseBotTrackLabel } from "./matching.js";
 import { messageFingerprint, isNewOrEditedMessage } from "./message-state.js";
-import { matchesAudioMetadata, durationMatches, mayAcceptAudio } from "./audio-validation.js";
+import { matchesAudioMetadata, durationMatches, mayAcceptAudio, arrivedAfterSelection } from "./audio-validation.js";
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export class TelegramMusic {
@@ -56,7 +56,7 @@ export class TelegramMusic {
     await this.connect();
     const title=String(track.title||"").trim(), artist=String(track.artist||"").trim();
     if(!title||!artist) throw new Error("Both song title and artist are required.");
-    const query=`${title} ${artist}`.replace(/\s+/g," ").trim();
+    const query=String(track.searchQuery || `${title} ${artist}`).replace(/\s+/g," ").trim();
     const bot=String(botOverride || this.botUsername).replace(/^@/, ""), started=Date.now();
     const peer=await this.client.getInputEntity(bot);
 
@@ -69,7 +69,8 @@ export class TelegramMusic {
     onStage("searching");
     await this.client.sendMessage(peer,{message:query});
 
-    let clicked=false, clickedAt=0, selectedLabel="", selectedDuration=null, lastProgressLog=0;
+    let clicked=false, clickedAt=0, clickedMessageId=null, maxMessageIdAtClick=0, selectedLabel="", selectedDuration=null, lastProgressLog=0;
+    let awaitingReselect=false, sourceSwitchMessageId=null, sourceSwitchFingerprint=null;
     const sourceAttempts=new Set();
     const paginationClicks=new Set();
     const processed=new Map();
@@ -90,25 +91,33 @@ export class TelegramMusic {
         // If the preferred channel reports an outage, switch automatically to the next
         // available channel instead of failing the entire provider transaction.
         const messageText=String(msg.message||"");
-        if(clicked && /temporarily unavailable|not available|unavailable|try again later|choose soundcloud|choose.*vk/i.test(messageText)) {
-          const sourceMessages=[msg,...messages].filter(Boolean);
-          const sourceChoices=sourceMessages.flatMap(sourceMsg=>flattenButtons(sourceMsg.replyMarkup?.rows||[]).map(button=>({button,msgId:sourceMsg.id})));
-          const preferred=[/soundcloud/i,/\bvk\b/i,/deezer/i];
-          const selected=preferred.map(re=>sourceChoices.find(item=>re.test(String(item.button.text||"")) && !sourceAttempts.has(String(item.button.text||"")) && item.button.data!=null)).find(Boolean);
+        if(clicked && /temporarily unavailable|not available|unavailable|try again later|failed to fetch|no results from|choose (?:a )?(?:different )?(?:channel|source)|select (?:a )?(?:different )?(?:channel|source)/i.test(messageText)) {
+          const sourceMessages=[msg,...messages].filter(sourceMsg=>sourceMsg && (sourceMsg.id===msg.id || isNewOrEditedMessage(sourceMsg,baseline,firstId)));
+          const sourceChoices=sourceMessages.flatMap(sourceMsg=>flattenButtons(sourceMsg.replyMarkup?.rows||[]).map(button=>({button,msgId:sourceMsg.id,sourceMsg})));
+          const usable=sourceChoices.filter(item=>item.button.data!=null && /deezer|soundcloud|\bvk\b|youtube|spotify|telegram|audio|channel|source/i.test(String(item.button.text||"")));
+          const selected=usable.find(item=>!sourceAttempts.has(String(item.button.text||"").trim().toLowerCase()));
           if(selected) {
-            const sourceLabel=String(selected.button.text||"");
-            sourceAttempts.add(sourceLabel);
-            console.warn(`[telegram:${this.workerId+1}:${bot}] Source unavailable; switching channel to ${sourceLabel}.`);
+            const sourceLabel=String(selected.button.text||"").trim();
+            sourceAttempts.add(sourceLabel.toLowerCase());
+            console.warn(`[telegram:${this.workerId+1}:${bot}] Source unavailable; switching to ${sourceLabel}. The track must be selected again after the channel switch.`);
             try {
+              const switchStarted=Date.now();
               await this.client.invoke(new Api.messages.GetBotCallbackAnswer({peer,msgId:selected.msgId,data:selected.button.data}));
-              onStage("switching_source");
+              console.log(`[telegram:${this.workerId+1}:${bot}] Channel callback completed in ${Date.now()-switchStarted}ms.`);
+              clicked=false; clickedAt=0; clickedMessageId=null; maxMessageIdAtClick=0; awaitingReselect=true;
+              sourceSwitchMessageId=selected.msgId;
+              sourceSwitchFingerprint=messageFingerprint(selected.sourceMsg);
+              onStage("switching_source_reselect_required");
             } catch(error) {
               console.warn(`[telegram:${this.workerId+1}:${bot}] Source switch ${sourceLabel} failed: ${error?.message||error}`);
+              throw new Error(`Could not switch to ${sourceLabel}: ${error?.message||error}`);
             }
+            break;
           }
+          if(usable.length===0) console.warn(`[telegram:${this.workerId+1}:${bot}] Source error detected but no actionable channel buttons were found.`);
         }
 
-        if(!clicked && buttons.length) {
+        if(!clicked && !awaitingReselect && buttons.length) {
           const more=buttons.find(button=>/more tracks|next page|next results/i.test(String(button.text||"")) && button.data!=null);
           const key=`${msg.id}:${String(more?.text||"")}`;
           if(more && !paginationClicks.has(key)) {
@@ -123,7 +132,11 @@ export class TelegramMusic {
           // Some search replies append a default/preview audio file. Never
           // accept media until Auren has clicked the exact matched result.
           const messageTime = Number(msg.date || 0) * 1000;
-          if (!mayAcceptAudio({clicked,clickedAt,messageTime})) {
+          const afterSelection = arrivedAfterSelection({
+            messageId: msg.id, maxMessageIdAtClick, selectedMessageId: clickedMessageId,
+            editDate: msg.editDate, clickedAt
+          });
+          if (!clicked || !afterSelection || !mayAcceptAudio({clicked,clickedAt,messageTime})) {
             console.log(`[telegram:${this.workerId+1}:${bot}] Ignoring unsolicited/pre-selection audio in message ${msg.id}.`);
             continue;
           }
@@ -149,24 +162,31 @@ export class TelegramMusic {
         }
 
         if(!clicked&&buttons.length) {
+          const isFreshAfterSourceSwitch = !awaitingReselect || msg.id !== sourceSwitchMessageId || fp !== sourceSwitchFingerprint;
+          if (!isFreshAfterSourceSwitch) continue;
           const match=bestButton({title,artist},rows);
           if(match) {
-            onStage("selecting");
-            console.log(`[telegram:${this.workerId+1}] Selected ${match.label} (title=${match.titleScore.toFixed(2)}, artist=${match.artistScore.toFixed(2)}, score=${match.score.toFixed(2)})`);
+            onStage(awaitingReselect ? "reselecting_after_channel_switch" : "selecting");
+            console.log(`[telegram:${this.workerId+1}:${bot}] ${awaitingReselect ? "Re-selecting" : "Selecting"} ${match.label} (title=${match.titleScore.toFixed(2)}, artist=${match.artistScore.toFixed(2)}, score=${match.score.toFixed(2)})`);
             try {
+              const clickStarted=Date.now();
               const answer=await this.client.invoke(new Api.messages.GetBotCallbackAnswer({peer,msgId:msg.id,data:match.button.data}));
+              console.log(`[telegram:${this.workerId+1}:${bot}] Track callback completed in ${Date.now()-clickStarted}ms.`);
               console.log(`[telegram:${this.workerId+1}] Callback accepted; alert=${Boolean(answer?.alert)} message=${String(answer?.message||"").slice(0,160)}`);
             } catch(error) {
               console.error(`[telegram:${this.workerId+1}] Callback failed:`,error?.message||error);
               throw new Error(`Matched "${match.label}" but Telegram rejected its button: ${error?.message||"unknown callback error"}`);
             }
-            clicked=true; clickedAt=Date.now(); selectedLabel=match.label;
+            clicked=true; clickedAt=Date.now(); clickedMessageId=msg.id;
+            maxMessageIdAtClick=Math.max(0,...messages.map(item=>Number(item?.id||0)));
+            selectedLabel=match.label;
             selectedDuration=this.findDuration(msg.message, match.label);
+            awaitingReselect=false; sourceSwitchMessageId=null; sourceSwitchFingerprint=null;
             console.log(`[telegram:${this.workerId+1}:${bot}] Selected result duration hint=${selectedDuration ?? "unknown"}s`);
             onStage("waiting_for_audio");
           } else {
             const ranked=buttons.map(b=>String(b.text||"")).filter(Boolean);
-            console.warn(`[telegram:${this.workerId+1}] No confident match for "${title}" by "${artist}". Candidates: ${ranked.join(" || ")}`);
+            console.warn(`[telegram:${this.workerId+1}:${bot}] No confident match for "${title}" by "${artist}". Candidates: ${ranked.join(" || ")}`);
           }
         }
       }
@@ -174,8 +194,9 @@ export class TelegramMusic {
         lastProgressLog=Date.now();
         console.log(`[telegram:${this.workerId+1}] Waiting; clicked=${clicked}; elapsed=${Math.round((Date.now()-started)/1000)}s`);
       }
-      await sleep(clicked?180:250);
+      await sleep(clicked?220:280);
     }
+    if(awaitingReselect) throw new Error(`Channel switch succeeded but the bot did not return a tracklist for re-selection: ${sourceAttempts.size} channel(s) tried.`);
     if(!clicked) throw new Error(`Search results arrived but no sufficiently confident title+artist match was found for "${title}" by "${artist}". Inspect candidate labels in Render logs.`);
     throw new Error(`Telegram accepted "${selectedLabel}", but no audio document arrived before timeout.`);
   }
