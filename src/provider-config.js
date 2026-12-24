@@ -8,7 +8,7 @@ export function parseBots(env) {
       configured = String(env.TELEGRAM_BOTS).split(/[\r\n,]+/);
     }
   }
-  if (!configured.length) configured = [env.TELEGRAM_BOT_USERNAME || "all_music_deezer_bot", "SaveZu_bot"];
+  if (!configured.length) configured = [env.TELEGRAM_BOT_USERNAME || "all_music_deezer_bot", "SaveZu_bot", "DeezerMusicBot"];
   const seen = new Set();
   return configured.map(value => value.trim().replace(/^@/, "")).filter(value => {
     if (!value || seen.has(value.toLowerCase())) return false;
