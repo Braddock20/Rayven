@@ -1,6 +1,6 @@
 import { TelegramClient, Api } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
-import { bestButton, flattenButtons } from "./matching.js";
+import { bestButton, flattenButtons, parseBotTrackLabel } from "./matching.js";
 import { messageFingerprint, isNewOrEditedMessage } from "./message-state.js";
 import { matchesAudioMetadata, durationMatches, mayAcceptAudio } from "./audio-validation.js";
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -23,6 +23,35 @@ export class TelegramMusic {
     })();
     try { await this.connecting; } finally { this.connecting=null; }
   }
+  async searchResults(query,botOverride=null,searchTimeoutMs=Math.min(this.timeoutMs,18000)) {
+    await this.connect();
+    const bot=String(botOverride || this.botUsername).replace(/^@/, "");
+    const peer=await this.client.getInputEntity(bot);
+    const baselineMessages=await this.client.getMessages(peer,{limit:50});
+    const baseline=new Map(baselineMessages.map(msg=>[msg.id,messageFingerprint(msg)]));
+    const firstId=Math.max(0,...baselineMessages.map(m=>m.id||0));
+    const started=Date.now();
+    await this.client.sendMessage(peer,{message:String(query||"").trim()});
+    const found=new Map();
+    while(Date.now()-started<searchTimeoutMs) {
+      const messages=await this.client.getMessages(peer,{limit:50});
+      for(const msg of [...messages].reverse()) {
+        if(!msg || !isNewOrEditedMessage(msg,baseline,firstId)) continue;
+        const labels=flattenButtons(msg.replyMarkup?.rows||[]).map(b=>String(b?.text||"").trim()).filter(Boolean);
+        for(const label of labels) {
+          const parsed=parseBotTrackLabel(label,bot);
+          if(!parsed) continue;
+          const key=parsed.label.toLowerCase();
+          if(!found.has(key)) found.set(key,{...parsed,provider:bot,source:"telegram"});
+        }
+      }
+      if(found.size) break;
+      await sleep(220);
+    }
+    console.log(`[telegram:${this.workerId+1}:${bot}] Search-only found ${found.size} candidate(s) for: ${query}`);
+    return [...found.values()];
+  }
+
   async retrieve(track,onStage=()=>{},botOverride=null) {
     await this.connect();
     const title=String(track.title||"").trim(), artist=String(track.artist||"").trim();
@@ -41,6 +70,8 @@ export class TelegramMusic {
     await this.client.sendMessage(peer,{message:query});
 
     let clicked=false, clickedAt=0, selectedLabel="", selectedDuration=null, lastProgressLog=0;
+    const sourceAttempts=new Set();
+    const paginationClicks=new Set();
     const processed=new Map();
     while(Date.now()-started<this.timeoutMs) {
       const messages=await this.client.getMessages(peer,{limit:60});
@@ -54,6 +85,39 @@ export class TelegramMusic {
         const buttons=flattenButtons(rows);
         if(msg.message) console.log(`[telegram:${this.workerId+1}] Message ${msg.id}: ${String(msg.message).slice(0,260).replace(/\s+/g," ")}`);
         if(buttons.length) console.log(`[telegram:${this.workerId+1}] Buttons ${msg.id}: ${buttons.map(b=>String(b.text||"")).join(" | ")}`);
+
+        // Some providers expose multiple download channels after a track is selected.
+        // If the preferred channel reports an outage, switch automatically to the next
+        // available channel instead of failing the entire provider transaction.
+        const messageText=String(msg.message||"");
+        if(clicked && /temporarily unavailable|not available|unavailable|try again later|choose soundcloud|choose.*vk/i.test(messageText)) {
+          const sourceMessages=[msg,...messages].filter(Boolean);
+          const sourceChoices=sourceMessages.flatMap(sourceMsg=>flattenButtons(sourceMsg.replyMarkup?.rows||[]).map(button=>({button,msgId:sourceMsg.id})));
+          const preferred=[/soundcloud/i,/\bvk\b/i,/deezer/i];
+          const selected=preferred.map(re=>sourceChoices.find(item=>re.test(String(item.button.text||"")) && !sourceAttempts.has(String(item.button.text||"")) && item.button.data!=null)).find(Boolean);
+          if(selected) {
+            const sourceLabel=String(selected.button.text||"");
+            sourceAttempts.add(sourceLabel);
+            console.warn(`[telegram:${this.workerId+1}:${bot}] Source unavailable; switching channel to ${sourceLabel}.`);
+            try {
+              await this.client.invoke(new Api.messages.GetBotCallbackAnswer({peer,msgId:selected.msgId,data:selected.button.data}));
+              onStage("switching_source");
+            } catch(error) {
+              console.warn(`[telegram:${this.workerId+1}:${bot}] Source switch ${sourceLabel} failed: ${error?.message||error}`);
+            }
+          }
+        }
+
+        if(!clicked && buttons.length) {
+          const more=buttons.find(button=>/more tracks|next page|next results/i.test(String(button.text||"")) && button.data!=null);
+          const key=`${msg.id}:${String(more?.text||"")}`;
+          if(more && !paginationClicks.has(key)) {
+            paginationClicks.add(key);
+            console.log(`[telegram:${this.workerId+1}:${bot}] No match on current page; requesting more results.`);
+            try { await this.client.invoke(new Api.messages.GetBotCallbackAnswer({peer,msgId:msg.id,data:more.data})); onStage("loading_more_results"); }
+            catch(error) { console.warn(`[telegram:${this.workerId+1}:${bot}] Pagination callback failed: ${error?.message||error}`); }
+          }
+        }
 
         if(msg.media?.document&&this.isAudio(msg)) {
           // Some search replies append a default/preview audio file. Never
