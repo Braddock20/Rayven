@@ -21,11 +21,41 @@ a{color:#c9dcff}.foot{margin-top:30px;font-size:12px;color:var(--muted)}
 <form class="search" id="searchForm"><input id="q" placeholder="Search songs, artists, albums…" autocomplete="off"><button class="btn">Search</button></form>
 <div class="results" id="results"></div><div class="status" id="status">Search for a track to begin.</div>
 </section>
-<section class="panel"><h3>API quick start</h3><p class="small">Search Deezer tracks</p><pre class="code">GET /api/v1/search?q=rema</pre><p class="small">Retrieve a selected Deezer track</p><pre class="code">GET /api/v1/retrieve/DEEZER_TRACK_ID</pre><p class="small">Health check</p><pre class="code">GET /health</pre></section>
+<section class="panel"><h3>API quick start</h3><p class="small">Search Deezer tracks</p><pre class="code">GET /api/v1/search?q=rema</pre><p class="small">Retrieve a selected Deezer track</p><pre class="code">GET /api/v1/retrieve/DEEZER_TRACK_ID</pre><p class="small">Poll the job, then download the audio</p><pre class="code">GET /api/v1/jobs/JOB_ID
+GET /api/v1/download/JOB_ID</pre><p class="small">Health check</p><pre class="code">GET /health</pre></section>
 <div class="foot">Audio is held in memory during retrieval and streamed to the requester. The Telegram login session is persisted as a secret; audio is not permanently stored.</div>
 </main>
 <script>
 const $=s=>document.querySelector(s), results=$("#results"), status=$("#status");
 $("#searchForm").addEventListener("submit",async e=>{e.preventDefault();const q=$("#q").value.trim();if(!q)return;results.innerHTML="";status.textContent="Searching Deezer…";try{const r=await fetch("/api/v1/search?q="+encodeURIComponent(q));const d=await r.json();if(!r.ok)throw Error(d.error);if(!d.results.length){status.textContent="No Deezer matches. You can still use the API query fallback.";return;}status.textContent=`${d.results.length} results`;for(const t of d.results){const el=document.createElement("div");el.className="track";const img=document.createElement("img");img.src=t.cover||"";img.alt="";const meta=document.createElement("div");meta.className="meta";const title=document.createElement("strong");title.textContent=t.title;const sub=document.createElement("span");sub.textContent=t.artist+" · "+t.album;meta.append(title,sub);const preview=document.createElement("button");preview.className="btn";preview.textContent="Preview";preview.onclick=()=>{if(t.preview)window.open(t.preview,"_blank");else status.textContent="No preview available.";};const get=document.createElement("button");get.className="btn";get.textContent="Retrieve";get.onclick=()=>retrieve(t);el.append(img,meta,preview,get);results.append(el);}}catch(err){status.textContent=err.message;}});
-async function retrieve(track){status.textContent=`Sending only “${track.title} ${track.artist}” to Telegram…`;for(const b of results.querySelectorAll("button"))b.disabled=true;try{const r=await fetch("/api/v1/retrieve/"+encodeURIComponent(track.id));const job=await r.json();if(!r.ok)throw Error(job.error||"Could not start retrieval");let ready=false;for(let i=0;i<160;i++){await new Promise(resolve=>setTimeout(resolve,1000));const sr=await fetch(job.statusUrl);const state=await sr.json();if(state.status==="failed")throw Error(state.error||"Retrieval failed");if(state.status==="completed"){const a=document.createElement("a");a.href=state.downloadUrl;a.download=`${track.title} - ${track.artist}.mp3`;a.click();status.textContent="Audio ready. A copy was sent to your Telegram Saved Messages. Download link remains available temporarily.";ready=true;break;}status.textContent=`Retrieval: ${state.stage||state.status}…`;}if(!ready)throw Error("Retrieval is taking too long. Check the job status URL.");}catch(err){status.textContent=err.message;}finally{for(const b of results.querySelectorAll("button"))b.disabled=false;}}
+async function retrieve(track){
+  status.textContent=`Sending only “${track.title} ${track.artist}” to Telegram…`;
+  for(const b of results.querySelectorAll("button"))b.disabled=true;
+  try{
+    const r=await fetch("/api/v1/retrieve/"+encodeURIComponent(track.id));
+    const job=await r.json(); if(!r.ok)throw Error(job.error||"Could not start retrieval");
+    let state=null;
+    for(let i=0;i<165;i++){
+      await new Promise(resolve=>setTimeout(resolve,1000));
+      const sr=await fetch(job.statusUrl,{cache:"no-store"});
+      state=await sr.json(); if(!sr.ok)throw Error(state.error||"Could not read retrieval status");
+      if(state.status==="failed")throw Error(state.error||"Retrieval failed");
+      if(state.status==="completed")break;
+      status.textContent=`Retrieval: ${state.stage||state.status}…`;
+    }
+    if(state?.status!=="completed")throw Error("Retrieval is taking too long. The job may still be running; use its status URL to check again.");
+    status.textContent="Audio received from Telegram. Preparing your download…";
+    const audioResponse=await fetch(state.downloadUrl,{cache:"no-store"});
+    if(!audioResponse.ok) { const problem=await audioResponse.json().catch(()=>({})); throw Error(problem.error||`Audio download failed (${audioResponse.status}).`); }
+    const audioBlob=await audioResponse.blob();
+    if(!audioBlob.size)throw Error("The audio download was empty. Please retry.");
+    const objectUrl=URL.createObjectURL(audioBlob);
+    const a=document.createElement("a");
+    a.href=objectUrl; a.download=state.filename||`${track.title} - ${track.artist}.mp3`;
+    a.style.display="none"; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(objectUrl),60000);
+    status.textContent=`Your audio is ready (${(audioBlob.size/1048576).toFixed(2)} MB). A copy was also sent to your Telegram Saved Messages.`;
+  }catch(err){status.textContent=err.message||"Download failed.";}
+  finally{for(const b of results.querySelectorAll("button"))b.disabled=false;}
+}
 </script></body></html>
