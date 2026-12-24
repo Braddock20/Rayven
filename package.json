@@ -1,6 +1,6 @@
 {
   "name": "auren-music-api",
-  "version": "10.0.0",
+  "version": "11.0.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node src/server.js",
     "login": "node scripts/login.js",
-    "check": "node --check src/server.js && node --check src/telegram.js && node --check src/audio-validation.js && node --check src/deezer.js && node --check src/matching.js && node --check src/queue.js && node --check src/litterbox.js && node --check src/worker-pool.js && node --check src/provider-config.js && node --check src/session-config.js && node --check src/message-state.js",
+    "check": "node --check src/server.js && node --check src/telegram.js && node --check src/audio-validation.js && node --check src/deezer.js && node --check src/matching.js && node --check src/queue.js && node --check src/litterbox.js && node --check src/worker-pool.js && node --check src/provider-config.js && node --check src/session-config.js && node --check src/message-state.js && node --check src/recording-identity.js && node --check src/provider-scheduler.js",
     "test": "node --test"
   },
   "dependencies": {
