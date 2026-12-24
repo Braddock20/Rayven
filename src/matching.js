@@ -7,6 +7,18 @@ function coverage(expected, candidate) {
   return a.length ? a.filter(x => b.has(x)).length / a.length : 0;
 }
 const bad = new Set(["vlog","reaction","reacts","review","commentary","explained","analysis","interview","podcast","tutorial","challenge","prank"]);
+
+// GramJS exposes inline keyboard rows as Api.KeyboardButtonRow objects
+// (row.buttons), not as arrays. Accept both shapes for compatibility.
+export function flattenButtons(rows) {
+  const out = [];
+  for (const row of rows || []) {
+    const buttons = Array.isArray(row) ? row : (row?.buttons || []);
+    for (const button of buttons) out.push(button);
+  }
+  return out;
+}
+
 export function scoreCandidate(track, label) {
   const titleScore = coverage(track.title, label), artistScore = coverage(track.artist, label);
   const unrelated = tokens(label).some(x => bad.has(x));
@@ -15,8 +27,9 @@ export function scoreCandidate(track, label) {
 }
 export function bestButton(track, rows) {
   const options=[];
-  for (const row of rows || []) for (const button of row || []) {
-    const label=String(button.text || "").trim(); if (!label || !button.data) continue;
+  for (const button of flattenButtons(rows)) {
+    const label=String(button?.text || "").trim();
+    if (!label || button?.data == null) continue;
     options.push({button,label,...scoreCandidate(track,label)});
   }
   options.sort((a,b)=>b.score-a.score);
