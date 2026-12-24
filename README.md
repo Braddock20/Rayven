@@ -1,6 +1,10 @@
-# Auren Music API v9 — Cooperative Retrieval Engine
+# Auren Music API v10 — Cooperative Retrieval Engine
 
 A Node.js API using Deezer-first discovery and a cooperative pool of Telegram music bots. Default order: `@all_music_deezer_bot`, `@SaveZu_bot`, then `@DeezerMusicBot`. It preserves the instant in-memory download and optional Litterbox mirror.
+
+## v10 improvements
+
+- **Retrieve all search results test mode:** the dashboard adds a button that submits every currently displayed search result as its own retrieval job, in small submission batches. Each job still runs through cooperative providers and normal audio validation. Individual results are tracked in Retrieval activity. This is an explicit test action and can create many provider transactions; use it carefully.
 
 ## v9 improvements
 
