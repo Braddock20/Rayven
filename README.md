@@ -1,4 +1,4 @@
-# Auren Music API Lite v2
+# Auren Music API Lite v4
 
 Single Node.js service for Deezer discovery and Telegram retrieval. No accounts, API keys, database, Cloudflare, or permanent audio storage.
 
@@ -23,7 +23,7 @@ Use only for audio you are authorized to retrieve and distribute; respect Telegr
 | GET | `/api/v1/jobs/:id` | Poll job |
 | GET | `/api/v1/download/:id` | Download completed audio |
 
-Selected-track request returns HTTP 202 with `jobId`, `statusUrl`, and `downloadUrl`. Poll status until `completed`, then request the download URL.
+Selected-track request returns HTTP 202 with `jobId`, `statusUrl`, and `downloadUrl`. Poll status until `completed`, then GET the returned `downloadUrl`. The dashboard now fetches the audio as a Blob before triggering the device download. Cross-origin browser clients are supported by permissive CORS by default (`CORS_ORIGIN=*`); set a specific origin for production. The download response includes content type, content length, and an attachment filename.
 
 ## Local setup
 Requires Node.js 20+.
@@ -38,7 +38,20 @@ npm start
 Never commit or share `.env` or the Telegram session.
 
 ## Render
-Create a Node Web Service; build `npm install`, start `npm start`. Set `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_SESSION`, `TELEGRAM_BOT_USERNAME=SaveZu_bot`, `MAX_QUEUE_SIZE=8`, `REQUEST_TIMEOUT_MS=150000`, `MAX_AUDIO_MB=35`, and `DOWNLOAD_TTL_MS=900000`. Use an always-on instance for persistent Telegram connectivity.
+Create a Node Web Service; build `npm install`, start `npm start`. Set `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_SESSION`, `TELEGRAM_BOT_USERNAME=SaveZu_bot`, `MAX_QUEUE_SIZE=8`, `REQUEST_TIMEOUT_MS=150000`, `MAX_AUDIO_MB=35`, and `DOWNLOAD_TTL_MS=900000`, and optionally `CORS_ORIGIN=*` (or your frontend origin). Use an always-on instance for persistent Telegram connectivity.
 
 ## Limits
-One retrieval at a time because all jobs share one bot chat. Jobs/audio exist only in process memory. A restart clears active jobs and links. The matcher is a conservative heuristic, not a trained ML model; calibrate it against real bot result labels. The app has no public API authentication or abuse protection yet, so keep it private until those are added.
+One retrieval at a time because all jobs share one bot chat. Jobs/audio exist only in process memory. A restart clears active jobs and links. The matcher is a conservative deterministic heuristic, not a trained ML model. It ranks candidate buttons using title and artist token coverage and fails closed when confidence is insufficient; it does not guarantee a correct match for every unusual label. The app has no public API authentication or abuse protection yet, so keep it private until those are added.
+
+
+## Example API client flow
+1. `GET /api/v1/retrieve/DEEZER_TRACK_ID` (or `POST /api/v1/retrieve`) returns HTTP 202 and a `statusUrl`.
+2. Poll `GET statusUrl` until `status` is `completed` or `failed`.
+3. When completed, GET `downloadUrl` and save the response body as the audio file. The API does not push a file into an arbitrary caller's chat; it serves the file over HTTP for the caller's app/client to download or forward.
+
+Example (shell):
+```sh
+curl -s https://YOUR-SERVICE.onrender.com/api/v1/retrieve/DEEZER_TRACK_ID
+# Poll the returned statusUrl until completed, then:
+curl -L -o song.mp3 https://YOUR-SERVICE.onrender.com/api/v1/download/JOB_ID
+```
