@@ -106,7 +106,7 @@ function startJob(track, req) {
     id, track: { title: track.title, artist: track.artist },
     status: "queued", stage: "queued", queuePosition: null,
     createdAt: Date.now(), startedAt: null, completedAt: null,
-    buffer: null, filename: null, mimeType: null, workerId: null,
+    buffer: null, filename: null, mimeType: null, workerId: null, provider: null,
     externalUrl: null, externalExpiry: null, externalUploadError: null,
     externalUploadStatus: "not_started", savedMessageStatus: "not_started",
     error: null, expiresAt: null, ...urls
@@ -123,6 +123,7 @@ function startJob(track, req) {
     .then(audio => {
       job.buffer = audio.buffer;
       job.workerId = audio.workerId;
+      job.provider = audio.provider || null;
       job.filename = audio.filename;
       job.mimeType = audio.mimeType;
       job.status = "completed";
@@ -184,6 +185,7 @@ app.get("/api/v1/jobs/:id", (req, res) => {
     savedMessageStatus: job.savedMessageStatus,
     filename: job.filename,
     mimeType: job.mimeType,
+    provider: job.provider,
     sizeBytes: job.buffer?.length || null,
     createdAt: new Date(job.createdAt).toISOString(),
     completedAt: job.completedAt ? new Date(job.completedAt).toISOString() : null,
