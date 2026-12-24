@@ -1,38 +1,24 @@
-const clean = value => String(value || "")
+const normalize = value => String(value || "")
   .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-  .toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-
-function tokens(value) {
-  return new Set(clean(value).split(/\s+/).filter(Boolean));
+  .toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim();
+const tokens = value => normalize(value).split(/\s+/).filter(Boolean);
+function coverage(expected, candidate) {
+  const a = [...new Set(tokens(expected))], b = new Set(tokens(candidate));
+  return a.length ? a.filter(x => b.has(x)).length / a.length : 0;
 }
-
-export function similarity(expected, candidate) {
-  const a = tokens(expected);
-  const b = tokens(candidate);
-  if (!a.size || !b.size) return 0;
-  let common = 0;
-  for (const token of a) if (b.has(token)) common++;
-  return common / a.size;
-}
-
+const bad = new Set(["vlog","reaction","reacts","review","commentary","explained","analysis","interview","podcast","tutorial","challenge","prank"]);
 export function scoreCandidate(track, label) {
-  const title = similarity(track.title, label);
-  const artist = similarity(track.artist, label);
-  const combined = `${track.title} ${track.artist}`;
-  const combinedScore = similarity(combined, label);
-  return Math.max((title * 0.48) + (artist * 0.42), combinedScore * 0.9);
+  const titleScore = coverage(track.title, label), artistScore = coverage(track.artist, label);
+  const unrelated = tokens(label).some(x => bad.has(x));
+  return { titleScore, artistScore, eligible: titleScore >= .8 && artistScore >= .75 && !unrelated,
+    score: titleScore * .55 + artistScore * .45 - (unrelated ? .5 : 0) };
 }
-
-export function bestButton(track, buttons) {
-  const candidates = [];
-  for (const row of buttons || []) {
-    for (const button of row || []) {
-      const label = button.text || "";
-      if (!label || !button.data) continue;
-      const score = scoreCandidate(track, label);
-      candidates.push({ button, label, score });
-    }
+export function bestButton(track, rows) {
+  const options=[];
+  for (const row of rows || []) for (const button of row || []) {
+    const label=String(button.text || "").trim(); if (!label || !button.data) continue;
+    options.push({button,label,...scoreCandidate(track,label)});
   }
-  candidates.sort((a, b) => b.score - a.score);
-  return candidates[0] || null;
+  options.sort((a,b)=>b.score-a.score);
+  return options[0]?.eligible ? options[0] : null;
 }
