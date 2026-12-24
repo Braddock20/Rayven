@@ -33,3 +33,6 @@ services:
         value: "24h"
       - key: CORS_ORIGIN
         value: "*"
+
+      - key: BOT_SEARCH_TIMEOUT_MS
+        value: "18000"
