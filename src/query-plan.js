@@ -7,8 +7,8 @@ export function buildQueryVariants(track) {
   const base = `${title} ${artist}`;
   const variants = [
     { query: base, reason: "canonical" },
-    { query: `"${title}" ${artist}`, reason: "quoted-title" },
-    { query: `${artist} ${title}`, reason: "artist-first" }
+    { query: `${artist} ${title}`, reason: "artist-first" },
+    { query: `"${title}" ${artist}`, reason: "quoted-title" }
   ];
   const simplifiedTitle = title.replace(/\s*\((?:feat\.?(?:uring)?|ft\.?)\s+[^)]*\)/ig, "").replace(/\s*\[(?:feat\.?(?:uring)?|ft\.?)\s+[^\]]*\]/ig, "").trim();
   if (simplifiedTitle && simplifiedTitle.toLowerCase() !== title.toLowerCase()) {
