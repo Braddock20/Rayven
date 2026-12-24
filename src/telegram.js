@@ -2,6 +2,7 @@ import { TelegramClient, Api } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import { bestButton, flattenButtons } from "./matching.js";
 import { messageFingerprint, isNewOrEditedMessage } from "./message-state.js";
+import { matchesAudioMetadata, durationMatches, mayAcceptAudio } from "./audio-validation.js";
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export class TelegramMusic {
@@ -22,12 +23,12 @@ export class TelegramMusic {
     })();
     try { await this.connecting; } finally { this.connecting=null; }
   }
-  async retrieve(track,onStage=()=>{}) {
+  async retrieve(track,onStage=()=>{},botOverride=null) {
     await this.connect();
     const title=String(track.title||"").trim(), artist=String(track.artist||"").trim();
     if(!title||!artist) throw new Error("Both song title and artist are required.");
     const query=`${title} ${artist}`.replace(/\s+/g," ").trim();
-    const bot=this.botUsername, started=Date.now();
+    const bot=String(botOverride || this.botUsername).replace(/^@/, ""), started=Date.now();
     const peer=await this.client.getInputEntity(bot);
 
     // Snapshot recent messages before sending. Some bot flows EDIT an existing
@@ -39,7 +40,7 @@ export class TelegramMusic {
     onStage("searching");
     await this.client.sendMessage(peer,{message:query});
 
-    let clicked=false, selectedLabel="", lastProgressLog=0;
+    let clicked=false, clickedAt=0, selectedLabel="", selectedDuration=null, lastProgressLog=0;
     const processed=new Map();
     while(Date.now()-started<this.timeoutMs) {
       const messages=await this.client.getMessages(peer,{limit:60});
@@ -55,7 +56,23 @@ export class TelegramMusic {
         if(buttons.length) console.log(`[telegram:${this.workerId+1}] Buttons ${msg.id}: ${buttons.map(b=>String(b.text||"")).join(" | ")}`);
 
         if(msg.media?.document&&this.isAudio(msg)) {
-          console.log(`[telegram:${this.workerId+1}] Audio detected in message ${msg.id}`);
+          // Some search replies append a default/preview audio file. Never
+          // accept media until Auren has clicked the exact matched result.
+          const messageTime = Number(msg.date || 0) * 1000;
+          if (!mayAcceptAudio({clicked,clickedAt,messageTime})) {
+            console.log(`[telegram:${this.workerId+1}:${bot}] Ignoring unsolicited/pre-selection audio in message ${msg.id}.`);
+            continue;
+          }
+          const metadata = this.audioMetadata(msg);
+          if (!matchesAudioMetadata({title, artist}, metadata)) {
+            console.warn(`[telegram:${this.workerId+1}:${bot}] Rejected audio metadata mismatch: ${JSON.stringify(metadata)}; selected=${selectedLabel}`);
+            continue;
+          }
+          if (!durationMatches(selectedDuration, metadata.duration)) {
+            console.warn(`[telegram:${this.workerId+1}:${bot}] Rejected duration mismatch: list=${selectedDuration}s file=${metadata.duration}s; selected=${selectedLabel}`);
+            continue;
+          }
+          console.log(`[telegram:${this.workerId+1}:${bot}] Selected-result audio detected in message ${msg.id}; metadata=${JSON.stringify(metadata)}`);
           onStage("receiving");
           // Parallel chunks reduce Telegram file transfer time where supported.
           const bytes=await this.client.downloadMedia(msg,{workers:4});
@@ -64,7 +81,7 @@ export class TelegramMusic {
           if(buffer.length>this.maxAudioBytes) throw new Error(`Audio exceeds ${Math.round(this.maxAudioBytes/1048576)} MB limit.`);
           const filename=this.filename(title,artist);
           onStage("audio_ready");
-          return {buffer,filename,mimeType:msg.media.document.mimeType||"audio/mpeg",selectedLabel,workerId:this.workerId};
+          return {buffer,filename,mimeType:msg.media.document.mimeType||"audio/mpeg",selectedLabel,workerId:this.workerId,provider:bot,duration:metadata.duration};
         }
 
         if(!clicked&&buttons.length) {
@@ -79,7 +96,10 @@ export class TelegramMusic {
               console.error(`[telegram:${this.workerId+1}] Callback failed:`,error?.message||error);
               throw new Error(`Matched "${match.label}" but Telegram rejected its button: ${error?.message||"unknown callback error"}`);
             }
-            clicked=true; selectedLabel=match.label; onStage("waiting_for_audio");
+            clicked=true; clickedAt=Date.now(); selectedLabel=match.label;
+            selectedDuration=this.findDuration(msg.message, match.label);
+            console.log(`[telegram:${this.workerId+1}:${bot}] Selected result duration hint=${selectedDuration ?? "unknown"}s`);
+            onStage("waiting_for_audio");
           } else {
             const ranked=buttons.map(b=>String(b.text||"")).filter(Boolean);
             console.warn(`[telegram:${this.workerId+1}] No confident match for "${title}" by "${artist}". Candidates: ${ranked.join(" || ")}`);
@@ -100,6 +120,28 @@ export class TelegramMusic {
     if(!Buffer.isBuffer(buffer)||!buffer.length) throw new Error("Cannot copy an empty audio buffer.");
     buffer.name=filename||"audio.mp3";
     return this.client.sendFile("me",{file:buffer,caption,forceDocument:true,workers:2});
+  }
+  audioMetadata(msg) {
+    const doc=msg.media?.document;
+    const attrs=doc?.attributes||[];
+    const audio=attrs.find(a=>a.className==="DocumentAttributeAudio");
+    const file=attrs.find(a=>a.className==="DocumentAttributeFilename");
+    return {
+      title:String(audio?.title||""), performer:String(audio?.performer||""),
+      duration:Number(audio?.duration||0)||null, filename:String(file?.fileName||"")
+    };
+  }
+  findDuration(message,label) {
+    const norm=s=>String(s||"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
+    const expected=norm(label).replace(/^#\d+ /,"");
+    for (const line of String(message||"").split(/\r?\n/)) {
+      const normalized=norm(line);
+      if (expected && normalized.includes(expected)) {
+        const match=line.match(/(?:^|\D)(\d{1,2}):(\d{2})(?:\D|$)/);
+        if(match) return Number(match[1])*60+Number(match[2]);
+      }
+    }
+    return null;
   }
   isAudio(msg) {
     const doc=msg.media?.document;if(!doc)return false;
