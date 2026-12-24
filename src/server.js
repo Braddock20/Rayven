@@ -14,7 +14,17 @@ const ttlMs=Number(process.env.DOWNLOAD_TTL_MS||900000);
 const queue=new SerialQueue(Number(process.env.MAX_QUEUE_SIZE||8)), jobs=new Map();
 const telegram=new TelegramMusic({apiId:process.env.TELEGRAM_API_ID,apiHash:process.env.TELEGRAM_API_HASH,
   session:process.env.TELEGRAM_SESSION,botUsername:process.env.TELEGRAM_BOT_USERNAME||"SaveZu_bot",timeoutMs,maxAudioBytes});
-app.disable("x-powered-by"); app.set("trust proxy", 1); app.use(express.json({limit:"64kb"})); app.use(express.static(path.join(here,"../public")));
+app.disable("x-powered-by"); app.set("trust proxy", 1);
+// Allow browser-based API clients on other origins to poll jobs and fetch audio.
+app.use((req,res,next)=>{
+  res.setHeader("Access-Control-Allow-Origin", process.env.CORS_ORIGIN || "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+  res.setHeader("Access-Control-Expose-Headers", "Content-Disposition,Content-Type,Content-Length");
+  if(req.method === "OPTIONS") return res.sendStatus(204);
+  next();
+});
+app.use(express.json({limit:"64kb"})); app.use(express.static(path.join(here,"../public")));
 
 app.get("/health",async(_req,res)=>{let connected=false;try{connected=!!telegram.client?.connected&&await telegram.client.checkAuthorization();}catch{}
   res.json({ok:true,service:"auren-music-api-lite",telegram:connected?"connected":"not-connected",queue:queue.pending,temporaryDownloads:[...jobs.values()].filter(j=>j.buffer).length});});
@@ -45,12 +55,12 @@ function startJob(track,req){
 }
 app.get("/api/v1/jobs/:id",(req,res)=>{const j=jobs.get(req.params.id);if(!j)return res.status(404).json({error:"Job not found or expired."});
   res.json({jobId:j.id,title:j.track.title,artist:j.track.artist,status:j.status,stage:j.stage,error:j.error,
-    downloadUrl:j.status==="completed"?`${req.protocol}://${req.get("host")}/api/v1/download/${j.id}`:null,expiresAt:j.expiresAt?new Date(j.expiresAt).toISOString():null});});
+    downloadUrl:j.status==="completed"?`${req.protocol}://${req.get("host")}/api/v1/download/${j.id}`:null,filename:j.filename||null,mimeType:j.mimeType||null,sizeBytes:j.buffer?.length||null,expiresAt:j.expiresAt?new Date(j.expiresAt).toISOString():null});});
 app.get("/api/v1/download/:id",(req,res)=>{const j=jobs.get(req.params.id);if(!j)return res.status(404).json({error:"Download not found or expired."});
   if(j.status!=="completed"||!j.buffer)return res.status(409).json({error:"Audio is not ready yet.",status:j.status,stage:j.stage});
   if(Date.now()>j.expiresAt){jobs.delete(j.id);return res.status(410).json({error:"Temporary link expired. Request the song again."});}
   res.set({"Content-Type":j.mimeType||"audio/mpeg","Content-Disposition":`attachment; filename*=UTF-8''${encodeURIComponent(j.filename)}`,
-    "Content-Length":String(j.buffer.length),"Cache-Control":"no-store"});res.send(j.buffer);});
+    "Content-Length":String(j.buffer.length),"Cache-Control":"no-store, no-cache, must-revalidate","Access-Control-Allow-Origin":process.env.CORS_ORIGIN||"*"});res.status(200).end(j.buffer);});
 
 setInterval(()=>{const now=Date.now();for(const[id,j]of jobs)if(j.expiresAt&&now>j.expiresAt)jobs.delete(id);},60000).unref();
 app.use((err,_req,res,_next)=>{console.error("[request-error]",err?.stack||err);if(!res.headersSent)res.status(err.statusCode||(err.name==="AbortError"?504:502)).json({error:err.message||"Request failed."});});
