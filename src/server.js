@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { searchTracks, suggestTracks, getTrack } from "./deezer.js";
 import { TelegramWorkerPool } from "./worker-pool.js";
 import { uploadTemporary } from "./litterbox.js";
+import { recordingIdentity } from "./recording-identity.js";
 
 const app = express();
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -14,6 +15,8 @@ const timeoutMs = Number(process.env.REQUEST_TIMEOUT_MS || 150000);
 const maxAudioBytes = Number(process.env.MAX_AUDIO_MB || 35) * 1024 * 1024;
 const ttlMs = Number(process.env.DOWNLOAD_TTL_MS || 900000);
 const jobs = new Map();
+// One active/successful retrieval per normalized recording identity. Failed jobs release the identity for retry.
+const recordingJobs = new Map();
 const telegram = new TelegramWorkerPool({
   env: process.env,
   timeoutMs,
@@ -48,7 +51,7 @@ app.get("/health", async (_req, res) => {
     service: "auren-music-api",
     telegram: connected ? "connected" : "not-connected",
     connectedWorkers: connected,
-    retrievalModel: "cooperative-parallel-provider-fanout",
+    retrievalModel: "identity-deduplicated-load-balanced-provider-lease",
     workers: telegram.stats,
     activeTemporaryDownloads: [...jobs.values()].filter(j => j.buffer).length
   });
@@ -106,11 +109,27 @@ app.post("/api/v1/retrieve", async (req, res, next) => {
 });
 
 function startJob(track, req) {
+  const identity = recordingIdentity(track);
+  const existingId = recordingJobs.get(identity);
+  const existing = existingId ? jobs.get(existingId) : null;
+  if (existing && existing.status !== "failed" && (!existing.expiresAt || existing.expiresAt > Date.now())) {
+    existing.requestCount = (existing.requestCount || 1) + 1;
+    return {
+      jobId: existing.id, recordingId: existing.recordingId, status: existing.status, title: existing.track.title, artist: existing.track.artist,
+      ...jobUrls(req, existing.id), deduplicated: true, requestCount: existing.requestCount,
+      provider: existing.provider, providerAttempts: existing.providerAttempts,
+      note: "This recording already has an active or successful retrieval. Auren reused its job instead of retrieving it again."
+    };
+  }
+  if (existingId) recordingJobs.delete(identity);
+
   const id = randomUUID();
   const urls = jobUrls(req, id);
   const job = {
-    id, track: { title: track.title, artist: track.artist },
-    status: "queued", stage: "queued", queuePosition: null, providerAttempts: telegram.bots.map(bot=>({bot,status:"scheduled"})),
+    id, identity, recordingId: identity, requestCount: 1,
+    track: { title: track.title, artist: track.artist, id: track.id || null, isrc: track.isrc || null, duration: track.duration || null, version: track.version || null },
+    status: "queued", stage: "queued", queuePosition: null,
+    providerAttempts: telegram.bots.map(bot=>({bot,status:"available"})),
     createdAt: Date.now(), startedAt: null, completedAt: null,
     buffer: null, filename: null, mimeType: null, workerId: null, provider: null,
     externalUrl: null, externalExpiry: null, externalUploadError: null,
@@ -118,22 +137,24 @@ function startJob(track, req) {
     error: null, expiresAt: null, ...urls
   };
   jobs.set(id, job);
+  recordingJobs.set(identity, id);
 
   telegram.retrieve(job.track, stage => {
     if (job.status === "completed" || job.status === "failed") return;
     job.stage = stage;
-    const activeBot=String(stage).match(/_(all_music_deezer_bot|SaveZu_bot|DeezerMusicBot)$/i)?.[1];
-    if(activeBot) { const attempt=job.providerAttempts.find(p=>p.bot.toLowerCase()===activeBot.toLowerCase()); if(attempt) attempt.status="searching"; }
     if (stage !== "queued") {
       job.status = "processing";
       if (!job.startedAt) job.startedAt = Date.now();
     }
-  }, info => { job.queuePosition = info.position; })
+  }, info => { job.queuePosition = info.position; }, attempt => {
+    const current = job.providerAttempts.find(p => p.bot.toLowerCase() === attempt.bot.toLowerCase());
+    if (current) Object.assign(current, attempt);
+  })
     .then(audio => {
       job.buffer = audio.buffer;
       job.workerId = audio.workerId;
       job.provider = audio.provider || null;
-      job.providerAttempts = job.providerAttempts.map(p=>({...p,status:p.bot===job.provider?"won":p.status==="searching"?"running":"scheduled"}));
+      job.providerAttempts = job.providerAttempts.map(p=>({...p,status:p.bot===job.provider?"won":p.status==="failed"?"failed":"skipped"}));
       job.filename = audio.filename;
       job.mimeType = audio.mimeType;
       job.status = "completed";
@@ -142,7 +163,7 @@ function startJob(track, req) {
       job.expiresAt = Date.now() + ttlMs;
       job.externalUploadStatus = "uploading";
       job.savedMessageStatus = "sending";
-      console.log(`[delivery] Job ${id} ready via worker ${audio.workerId + 1} (${job.buffer.length} bytes).`);
+      console.log(`[delivery] Unique recording ${id} ready via @${audio.provider}, worker ${audio.workerId + 1} (${job.buffer.length} bytes).`);
 
       const background = [
         uploadTemporary(job.buffer, job.filename, job.mimeType, process.env.LITTERBOX_EXPIRY || "24h")
@@ -165,15 +186,16 @@ function startJob(track, req) {
     .catch(error => {
       job.status = "failed"; job.stage = "failed";
       job.error = error.message || "Retrieval failed.";
-      job.providerAttempts = job.providerAttempts.map(p=>({...p,status:p.status==="won"?"won":"failed"}));
+      job.providerAttempts = job.providerAttempts.map(p=>({...p,status:p.status==="won"?"won":p.status==="failed"?"failed":"not_attempted"}));
       job.expiresAt = Date.now() + 300000;
+      if (recordingJobs.get(identity) === id) recordingJobs.delete(identity);
       console.error(`[job ${id}]`, job.error);
     });
 
   return {
-    jobId: id, status: job.status, title: job.track.title, artist: job.track.artist,
-    ...urls, workers: telegram.stats, providerAttempts: job.providerAttempts,
-    note: `Requests are accepted concurrently across ${telegram.stats.workerCount} isolated Telegram worker(s). Configure a different Telegram account/session for each worker to increase parallel Telegram retrieval.`
+    jobId: id, recordingId: job.recordingId, status: job.status, title: job.track.title, artist: job.track.artist,
+    ...urls, deduplicated: false, workers: telegram.stats, providerAttempts: job.providerAttempts,
+    note: "One provider owns each unique recording task. Idle providers take other songs; failed tasks are handed to the next provider. Successful identities are reused while cached."
   };
 }
 
@@ -182,6 +204,7 @@ app.get("/api/v1/jobs/:id", (req, res) => {
   if (!job) return res.status(404).json({ error: "Job not found or expired." });
   res.json({
     jobId: job.id,
+    recordingId: job.recordingId,
     title: job.track.title,
     artist: job.track.artist,
     status: job.status,
@@ -198,6 +221,8 @@ app.get("/api/v1/jobs/:id", (req, res) => {
     mimeType: job.mimeType,
     provider: job.provider,
     providerAttempts: job.providerAttempts,
+    requestCount: job.requestCount || 1,
+    deduplicated: (job.requestCount || 1) > 1,
     sizeBytes: job.buffer?.length || null,
     createdAt: new Date(job.createdAt).toISOString(),
     completedAt: job.completedAt ? new Date(job.completedAt).toISOString() : null,
@@ -213,6 +238,7 @@ app.get("/api/v1/download/:id", (req, res) => {
   }
   if (job.expiresAt && Date.now() > job.expiresAt) {
     jobs.delete(job.id);
+    if (recordingJobs.get(job.identity) === job.id) recordingJobs.delete(job.identity);
     return res.status(410).json({ error: "Temporary service link expired. Use the public Litterbox URL if it is still within its expiry period, or request the song again." });
   }
   res.set({
@@ -227,7 +253,10 @@ app.get("/api/v1/download/:id", (req, res) => {
 
 setInterval(() => {
   const now = Date.now();
-  for (const [id, job] of jobs) if (job.expiresAt && now > job.expiresAt) jobs.delete(id);
+  for (const [id, job] of jobs) if (job.expiresAt && now > job.expiresAt) {
+    jobs.delete(id);
+    if (recordingJobs.get(job.identity) === id) recordingJobs.delete(job.identity);
+  }
 }, 60000).unref();
 
 app.use((error, _req, res, _next) => {
