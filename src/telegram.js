@@ -59,10 +59,7 @@ export class TelegramMusic {
           if(!buffer.length) { console.log("[telegram] Document download returned zero bytes; continuing to poll."); continue; }
           if(buffer.length>this.maxAudioBytes) throw new Error(`Audio exceeds ${Math.round(this.maxAudioBytes/1048576)} MB limit.`);
           const filename=this.filename(title,artist);
-          onStage("copying"); buffer.name=filename;
-          console.log(`[telegram] Copying ${buffer.length} bytes to Saved Messages.`);
-          await this.client.sendFile("me",{file:buffer,caption:`${title} — ${artist}\nAuren Music API`,forceDocument:true,workers:1});
-          onStage("complete");
+          onStage("audio_ready");
           return {buffer,filename,mimeType:msg.media.document.mimeType||"audio/mpeg",selectedLabel};
         }
 
@@ -89,10 +86,18 @@ export class TelegramMusic {
         lastProgressLog=Date.now();
         console.log(`[telegram] Still waiting; clicked=${clicked}; elapsed=${Math.round((Date.now()-started)/1000)}s`);
       }
-      await sleep(900);
+      // Short polling interval keeps the hand-off close to the bot update without
+      // hammering Telegram with an excessively tight request loop.
+      await sleep(clicked ? 250 : 350);
     }
     if(!clicked) throw new Error("Telegram search was sent, but no inline result button matching BOTH the song title and artist was detected. Check Render logs for the bot message and button labels.");
     throw new Error(`Telegram accepted the result button "${selectedLabel}", but no audio document arrived before timeout.`);
+  }
+  async copyToSavedMessages(buffer, filename, caption = "Auren Music API") {
+    await this.connect();
+    if (!Buffer.isBuffer(buffer) || !buffer.length) throw new Error("Cannot copy an empty audio buffer.");
+    buffer.name = filename || "audio.mp3";
+    return this.client.sendFile("me", { file: buffer, caption, forceDocument: true, workers: 1 });
   }
   isAudio(msg) {
     const doc=msg.media?.document; if(!doc) return false;
