@@ -4,8 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { searchTracks, suggestTracks, getTrack } from "./deezer.js";
-import { TelegramMusic } from "./telegram.js";
-import { SerialQueue } from "./queue.js";
+import { TelegramWorkerPool } from "./worker-pool.js";
 import { uploadTemporary } from "./litterbox.js";
 
 const app = express();
@@ -14,15 +13,12 @@ const port = Number(process.env.PORT || 3000);
 const timeoutMs = Number(process.env.REQUEST_TIMEOUT_MS || 150000);
 const maxAudioBytes = Number(process.env.MAX_AUDIO_MB || 35) * 1024 * 1024;
 const ttlMs = Number(process.env.DOWNLOAD_TTL_MS || 900000);
-const queue = new SerialQueue(Number(process.env.MAX_QUEUE_SIZE || 100));
 const jobs = new Map();
-const telegram = new TelegramMusic({
-  apiId: process.env.TELEGRAM_API_ID,
-  apiHash: process.env.TELEGRAM_API_HASH,
-  session: process.env.TELEGRAM_SESSION,
-  botUsername: process.env.TELEGRAM_BOT_USERNAME || "SaveZu_bot",
+const telegram = new TelegramWorkerPool({
+  env: process.env,
   timeoutMs,
-  maxAudioBytes
+  maxAudioBytes,
+  maxPending: Number(process.env.MAX_QUEUE_SIZE || 100)
 });
 
 app.disable("x-powered-by");
@@ -45,14 +41,15 @@ const jobUrls = (req, id) => ({
 });
 
 app.get("/health", async (_req, res) => {
-  let connected = false;
-  try { connected = !!telegram.client?.connected && await telegram.client.checkAuthorization(); } catch {}
+  const workerStats = telegram.stats;
+  const connected = workerStats.workers.filter(w => w.connected).length;
   res.json({
     ok: true,
     service: "auren-music-api",
     telegram: connected ? "connected" : "not-connected",
-    retrievalModel: "single-chat-safe-queue-fast-delivery",
-    queue: queue.stats,
+    connectedWorkers: connected,
+    retrievalModel: "isolated-telegram-worker-pool",
+    workers: telegram.stats,
     activeTemporaryDownloads: [...jobs.values()].filter(j => j.buffer).length
   });
 });
@@ -106,90 +103,65 @@ function startJob(track, req) {
   const id = randomUUID();
   const urls = jobUrls(req, id);
   const job = {
-    id,
-    track: { title: track.title, artist: track.artist },
-    status: "queued",
-    stage: "queued",
-    queuePosition: null,
-    createdAt: Date.now(),
-    startedAt: null,
-    completedAt: null,
-    buffer: null,
-    filename: null,
-    mimeType: null,
-    externalUrl: null,
-    externalExpiry: null,
-    externalUploadError: null,
-    externalUploadStatus: "not_started",
-    savedMessageStatus: "not_started",
-    error: null,
-    expiresAt: null,
-    ...urls
+    id, track: { title: track.title, artist: track.artist },
+    status: "queued", stage: "queued", queuePosition: null,
+    createdAt: Date.now(), startedAt: null, completedAt: null,
+    buffer: null, filename: null, mimeType: null, workerId: null,
+    externalUrl: null, externalExpiry: null, externalUploadError: null,
+    externalUploadStatus: "not_started", savedMessageStatus: "not_started",
+    error: null, expiresAt: null, ...urls
   };
   jobs.set(id, job);
 
-  queue.run(async () => {
-    job.status = "processing";
-    job.stage = "searching";
-    job.startedAt = Date.now();
-    job.queuePosition = 0;
-    try {
-      const audio = await telegram.retrieve(job.track, stage => { job.stage = stage; });
+  telegram.retrieve(job.track, stage => {
+    job.stage = stage;
+    if (stage !== "queued") {
+      job.status = "processing";
+      if (!job.startedAt) job.startedAt = Date.now();
+    }
+  }, info => { job.queuePosition = info.position; })
+    .then(audio => {
       job.buffer = audio.buffer;
+      job.workerId = audio.workerId;
       job.filename = audio.filename;
       job.mimeType = audio.mimeType;
-
-      // Fast path: make the service URL usable immediately. Do not wait for
-      // Saved Messages or a third-party host before releasing the audio.
       job.status = "completed";
       job.stage = "audio_ready";
       job.completedAt = Date.now();
       job.expiresAt = Date.now() + ttlMs;
       job.externalUploadStatus = "uploading";
       job.savedMessageStatus = "sending";
-      console.log(`[delivery] Job ${id} is downloadable now (${job.buffer.length} bytes).`);
+      console.log(`[delivery] Job ${id} ready via worker ${audio.workerId + 1} (${job.buffer.length} bytes).`);
 
-      // Side effects run in parallel and never hold up the requester.
       const background = [
         uploadTemporary(job.buffer, job.filename, job.mimeType, process.env.LITTERBOX_EXPIRY || "24h")
           .then(hosted => {
-            job.externalUrl = hosted.url;
-            job.externalExpiry = hosted.expiresIn;
+            job.externalUrl = hosted.url; job.externalExpiry = hosted.expiresIn;
             job.externalUploadStatus = "ready";
             console.log(`[delivery] Temporary public URL ready for ${id}.`);
           })
           .catch(error => {
             job.externalUploadStatus = "failed";
             job.externalUploadError = error.message || "Temporary host upload failed.";
-            console.error(`[delivery] Litterbox upload failed for job ${id}:`, job.externalUploadError);
+            console.error(`[delivery] Litterbox upload failed for ${id}:`, job.externalUploadError);
           }),
-        telegram.copyToSavedMessages(job.buffer, job.filename, `${job.track.title} — ${job.track.artist}\nAuren Music API`)
+        telegram.copyToSavedMessages(job.workerId, job.buffer, job.filename, `${job.track.title} — ${job.track.artist}\nAuren Music API`)
           .then(() => { job.savedMessageStatus = "sent"; console.log(`[delivery] Saved Messages copy sent for ${id}.`); })
           .catch(error => { job.savedMessageStatus = "failed"; console.error(`[delivery] Saved Messages copy failed for ${id}:`, error?.message || error); })
       ];
       Promise.allSettled(background).catch(() => {});
-    } catch (error) {
-      job.status = "failed";
-      job.stage = "failed";
+    })
+    .catch(error => {
+      job.status = "failed"; job.stage = "failed";
       job.error = error.message || "Retrieval failed.";
       job.expiresAt = Date.now() + 300000;
-    }
-  }, info => { job.queuePosition = info.position; })
-    .catch(error => {
-      job.status = "failed";
-      job.stage = "failed";
-      job.error = error.message || "Queue failed.";
-      job.expiresAt = Date.now() + 300000;
+      console.error(`[job ${id}]`, job.error);
     });
 
   return {
-    jobId: id,
-    status: job.status,
-    title: job.track.title,
-    artist: job.track.artist,
-    ...urls,
-    queue: queue.stats,
-    note: "Requests are accepted concurrently. This single Telegram bot chat processes retrieval transactions one at a time to prevent cross-matching results."
+    jobId: id, status: job.status, title: job.track.title, artist: job.track.artist,
+    ...urls, workers: telegram.stats,
+    note: `Requests are accepted concurrently across ${telegram.stats.workerCount} isolated Telegram worker(s). Configure a different Telegram account/session for each worker to increase parallel Telegram retrieval.`
   };
 }
 
@@ -251,9 +223,9 @@ app.use((error, _req, res, _next) => {
 
 const server = app.listen(port, () => {
   console.log(`Auren Music API listening on ${port}`);
-  telegram.connect()
-    .then(() => console.log("Telegram session connected"))
-    .catch(error => console.error("Telegram not ready:", error.message));
+  telegram.connectAll()
+    .then(results => console.log(`Telegram worker startup complete: ${results.filter(r => r.status === "fulfilled").length}/${results.length} connected`))
+    .catch(error => console.error("Telegram workers not ready:", error.message));
 });
 
 async function shutdown(signal) {
