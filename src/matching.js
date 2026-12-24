@@ -60,3 +60,20 @@ export function bestButton(track, rows) {
   const ranked = rankButtons(track, rows);
   return ranked.find(item => item.eligible) || null;
 }
+
+
+export function parseBotTrackLabel(rawLabel, provider="") {
+  const cleaned=String(rawLabel||"")
+    .replace(/^\s*[•·]\s*/,"")
+    .replace(/^\s*\d{1,2}:\d{2}\s*[•·-]\s*/,"")
+    .replace(/^\s*[#№]?\d+[.)]?\s*/,"")
+    .replace(/^\s*[•·]\s*/,"")
+    .replace(/^\s*\d{1,2}:\d{2}\s*[•·-]\s*/,"")
+    .replace(/^▶️?\s*/,"")
+    .trim();
+  if(!cleaned || /^(more tracks|close|deezer|soundcloud|vk|listen|lyrics|artist|next|previous|back|menu)$/i.test(cleaned)) return null;
+  const split=cleaned.match(/^(.+?)\s+[—–-]\s+(.+)$/);
+  if(!split || cleaned.length<5) return null;
+  const titleFirst=String(provider).toLowerCase()==="all_music_deezer_bot";
+  return {label:cleaned,title:(titleFirst?split[1]:split[2]).trim(),artist:(titleFirst?split[2]:split[1]).trim()};
+}
