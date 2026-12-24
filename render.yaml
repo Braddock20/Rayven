@@ -27,3 +27,5 @@ services:
         value: "35"
       - key: DOWNLOAD_TTL_MS
         value: "900000"
+      - key: CORS_ORIGIN
+        value: "*"
