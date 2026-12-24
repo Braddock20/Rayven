@@ -6,7 +6,7 @@ export class SerialQueue {
   }
 
   run(task) {
-    if (this.pending >= this.maxPending + 1) {
+    if (this.pending >= this.maxPending) {
       const error = new Error("Retrieval queue is full. Try again shortly.");
       error.statusCode = 503;
       return Promise.reject(error);
