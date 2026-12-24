@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { bestButton, flattenButtons, scoreCandidate } from "../src/matching.js";
+import { bestButton, flattenButtons, scoreCandidate, parseBotTrackLabel } from "../src/matching.js";
 
 const btn = text => ({ text, data: Buffer.from(text) });
 
@@ -38,4 +38,12 @@ test("fails closed if no candidate matches both fields", () => {
 
 test("flattens GramJS keyboard row objects", () => {
   assert.equal(flattenButtons([{ buttons: [btn("one"), btn("two")] }]).length, 2);
+});
+
+
+test("parses title-first All Musica results and strips duration",()=>{
+  assert.deepEqual(parseBotTrackLabel("• 2:53 • Stay With Me — Sam Smith","all_music_deezer_bot"),{label:"Stay With Me — Sam Smith",title:"Stay With Me",artist:"Sam Smith"});
+});
+test("parses artist-first numbered DeezerMusic results",()=>{
+  assert.deepEqual(parseBotTrackLabel("3. Pheelz - Finesse (feat. BNXN)","DeezerMusicBot"),{label:"Pheelz - Finesse (feat. BNXN)",title:"Finesse (feat. BNXN)",artist:"Pheelz"});
 });
