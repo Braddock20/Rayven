@@ -91,15 +91,17 @@ export class TelegramWorkerPool {
     throw new Error(`All providers failed for this recording: ${failures.map(f => `@${f.bot}: ${f.message}`).join(" | ")}`);
   }
   async searchFallback(query,{timeoutMs=18000}={}) {
-    const attempts=this.bots.map((bot,index)=>this.runProvider(bot,worker=>{
-      console.log(`[pool] Search fan-out ${index+1}/${this.bots.length}: @${bot}.`);
+    // DeezerMusicBot mirrors Deezer catalog — skip for search (Pulse already searched Deezer).
+    const searchBots = this.bots.filter(bot => String(bot).replace(/^@/, "").toLowerCase() !== "deezermusicbot");
+    const attempts=searchBots.map((bot,index)=>this.runProvider(bot,worker=>{
+      console.log(`[pool] Search fan-out ${index+1}/${searchBots.length}: @${bot}.`);
       return worker.telegram.searchResults(query,bot,timeoutMs);
     }));
     const settled=await Promise.allSettled(attempts);
     const results=[];
     settled.forEach((item,index)=>{
       if(item.status==="fulfilled") results.push(...item.value);
-      else console.warn(`[pool] Search provider @${this.bots[index]} failed: ${item.reason?.message||item.reason}`);
+      else console.warn(`[pool] Search provider @${searchBots[index]} failed: ${item.reason?.message||item.reason}`);
     });
     const seen=new Set();
     return results.filter(item=>{const key=`${item.title}|${item.artist}`.toLowerCase();if(seen.has(key))return false;seen.add(key);return true;});

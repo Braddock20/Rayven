@@ -38,11 +38,26 @@ export class TelegramMusic {
       for(const msg of [...messages].reverse()) {
         if(!msg || !isNewOrEditedMessage(msg,baseline,firstId)) continue;
         const labels=flattenButtons(msg.replyMarkup?.rows||[]).map(b=>String(b?.text||"").trim()).filter(Boolean);
+        // Prefer any external image URL on the message (webpage preview / caption links).
+        let thumb=null;
+        try {
+          const media=msg.media;
+          const web=media?.webpage;
+          thumb = web?.photo
+            ? null // gramJS photo needs download; skip binary here
+            : null;
+          const text=String(msg.message||"");
+          const urlMatch=text.match(/https?:\/\/\S+\.(?:jpg|jpeg|png|webp)(?:\?\S*)?/i)
+            || text.match(/https?:\/\/cdn-images\.dzcdn\.net\/\S+/i)
+            || text.match(/https?:\/\/i\.scdn\.co\/\S+/i)
+            || text.match(/https?:\/\/img\.youtube\.com\/\S+/i);
+          if(urlMatch) thumb=urlMatch[0].replace(/[)>\]]+$/,"");
+        } catch(_) {}
         for(const label of labels) {
           const parsed=parseBotTrackLabel(label,bot);
           if(!parsed) continue;
           const key=parsed.label.toLowerCase();
-          if(!found.has(key)) found.set(key,{...parsed,provider:bot,source:"telegram"});
+          if(!found.has(key)) found.set(key,{...parsed,provider:bot,source:"telegram",thumbnail:thumb||null,cover:thumb||null});
         }
       }
       if(found.size) break;
