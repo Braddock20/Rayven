@@ -60,15 +60,89 @@ app.get("/health", async (_req, res) => {
 app.get("/api/v1/search", async (req, res, next) => {
   const q = String(req.query.q || "").trim();
   if (!q) return res.status(400).json({ error: "Query parameter q is required." });
+  const limit = Math.min(30, Math.max(1, Number(req.query.limit || 15)));
+  // bots=1 | forceTelegram=1 | mode=smart → always consult Telegram bots and merge when useful
+  const forceBots = ["1","true","yes"].includes(String(req.query.bots || req.query.forceTelegram || "").toLowerCase())
+    || String(req.query.mode || "").toLowerCase() === "smart";
   let deezerResults = [];
   let deezerError = null;
-  try { deezerResults = await searchTracks(q, Number(req.query.limit || 15)); }
+  try { deezerResults = await searchTracks(q, limit); }
   catch (error) { deezerError = error.message || "Deezer search failed."; }
-  if (deezerResults.length) return res.json({ query:q, source:"deezer", results:deezerResults, fallbackUsed:false, providers:telegram.bots });
-  try {
-    const botResults = await telegram.searchFallback(q, {timeoutMs:Number(process.env.BOT_SEARCH_TIMEOUT_MS || 18000)});
-    return res.json({query:q,source:"telegram",results:botResults,fallbackUsed:true,deezerError,providers:telegram.bots});
-  } catch (error) { return res.json({query:q,source:"telegram",results:[],fallbackUsed:true,deezerError,searchError:error.message||"Telegram provider search failed.",providers:telegram.bots}); }
+
+  const scoreQuery = (track) => {
+    const norm = (s) => String(s || "").toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+    const qn = norm(q);
+    const tokens = qn.split(" ").filter((t) => t.length > 1);
+    if (!tokens.length) return 0;
+    const title = norm(track.title);
+    const artist = norm(track.artist);
+    const hay = title + " " + artist;
+    let hit = 0;
+    for (const t of tokens) if (hay.includes(t)) hit++;
+    const coverage = hit / tokens.length;
+    const phrase = hay.includes(qn) ? 0.35 : 0;
+    const titleHit = tokens.filter((t) => title.includes(t)).length / tokens.length;
+    const artistHit = tokens.filter((t) => artist.includes(t)).length / tokens.length;
+    return Math.min(1, coverage * 0.55 + titleHit * 0.25 + artistHit * 0.2 + phrase);
+  };
+
+  const scoredDeezer = deezerResults.map((t) => ({ ...t, matchScore: scoreQuery(t) }));
+  scoredDeezer.sort((a, b) => (b.matchScore || 0) - (a.matchScore || 0));
+  const topScore = scoredDeezer[0]?.matchScore || 0;
+  const strongCount = scoredDeezer.filter((t) => (t.matchScore || 0) >= 0.55).length;
+  const needBots = forceBots || !scoredDeezer.length || topScore < 0.45 || strongCount < 1;
+
+  let botResults = [];
+  let searchError = null;
+  if (needBots) {
+    try {
+      const timeoutMs = Math.min(
+        Number(process.env.BOT_SEARCH_TIMEOUT_MS || 18000),
+        forceBots ? 14000 : 12000
+      );
+      botResults = await telegram.searchFallback(q, { timeoutMs });
+      botResults = botResults.map((t) => ({ ...t, matchScore: scoreQuery(t), source: t.source || "telegram" }));
+      botResults.sort((a, b) => (b.matchScore || 0) - (a.matchScore || 0));
+    } catch (error) {
+      searchError = error.message || "Telegram provider search failed.";
+    }
+  }
+
+  // Merge: strong catalog hits first, then bot candidates not already covered
+  const seen = new Set();
+  const keyOf = (t) => `${String(t.title || "").toLowerCase()}|${String(t.artist || "").toLowerCase()}`;
+  const merged = [];
+  for (const t of scoredDeezer) {
+    const k = keyOf(t);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    merged.push(t);
+  }
+  for (const t of botResults) {
+    const k = keyOf(t);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    merged.push(t);
+  }
+
+  const source = botResults.length && scoredDeezer.length
+    ? "mixed"
+    : botResults.length
+      ? "telegram"
+      : "deezer";
+
+  return res.json({
+    query: q,
+    source,
+    results: merged.slice(0, limit),
+    fallbackUsed: botResults.length > 0,
+    deezerCount: scoredDeezer.length,
+    botCount: botResults.length,
+    topScore,
+    deezerError,
+    searchError,
+    providers: telegram.bots,
+  });
 });
 app.get("/api/v1/suggest", async (req, res, next) => {
   try {
