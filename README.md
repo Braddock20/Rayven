@@ -1,3 +1,30 @@
+# Rayven (Auren) — Full-audio retrieval engine
+
+**Role:** Pull **full audio** tracks via Telegram music bots.  
+**Not required for previews:** the public edge API is [Pulse](https://github.com/Braddock20/pulse-music-api) (Cloudflare Worker). Pulse can optionally call this service when a client wants a full file.
+
+## How Pulse and Rayven connect (loose)
+
+| Service | Runs on | Responsibility | Failure impact |
+|---------|---------|----------------|----------------|
+| **Pulse** | Cloudflare Workers | Search, 30s previews, `/full` job starter | Independent — works without Rayven |
+| **Rayven** | Node (Render) | Full-track Telegram retrieval only | Independent — works without Pulse |
+
+Pulse sets `RAYVEN_BASE_URL` → `POST /api/v1/retrieve`. Job state stays on Rayven. Client polls Rayven `statusUrl` / `downloadUrl`.
+
+## Sessions: manual env only (no Neon / DB)
+
+Telegram sessions are **strings you put in environment variables**. No database required.
+
+1. Locally: `TELEGRAM_API_ID` + `TELEGRAM_API_HASH` in `.env`, then `npm run login` (or `node scripts/login.js`).
+2. Copy the printed session string into Render (or your host) as:
+   - `TELEGRAM_SESSION` — primary account
+   - `TELEGRAM_SESSIONS` — optional JSON array of extra accounts (different Telegram users)
+
+Neon / Postgres is **not** used. If you previously hit Neon limits, this service does not depend on it.
+
+---
+
 # Auren Music API v11 — Coordinated Retrieval Engine
 
 A Node.js API using Deezer-first discovery and a cooperative pool of Telegram music bots. Default order: `@all_music_deezer_bot`, `@SaveZu_bot`, then `@DeezerMusicBot`. It preserves the instant in-memory download and optional Litterbox mirror.
