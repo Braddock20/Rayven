@@ -96,9 +96,10 @@ app.get("/api/v1/search", async (req, res, next) => {
   let searchError = null;
   if (needBots) {
     try {
+      const requested = Number(req.query.timeoutMs || 0);
       const timeoutMs = Math.min(
         Number(process.env.BOT_SEARCH_TIMEOUT_MS || 18000),
-        forceBots ? 14000 : 12000
+        requested > 0 ? requested : (forceBots ? 10000 : 9000)
       );
       botResults = await telegram.searchFallback(q, { timeoutMs });
       botResults = botResults.map((t) => ({ ...t, matchScore: scoreQuery(t), source: t.source || "telegram" }));
