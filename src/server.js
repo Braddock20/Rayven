@@ -108,21 +108,32 @@ app.get("/api/v1/search", async (req, res, next) => {
     }
   }
 
-  // Merge: strong catalog hits first, then bot candidates not already covered
+  // Merge by relevance score (not catalog-first). Reserve room for bot hits
+  // so a full Deezer page cannot hide Telegram candidates behind slice(limit).
   const seen = new Set();
   const keyOf = (t) => `${String(t.title || "").toLowerCase()}|${String(t.artist || "").toLowerCase()}`;
-  const merged = [];
-  for (const t of scoredDeezer) {
+  const unique = [];
+  for (const t of [...scoredDeezer, ...botResults]) {
     const k = keyOf(t);
-    if (seen.has(k)) continue;
+    if (!k || k === "|" || seen.has(k)) continue;
     seen.add(k);
-    merged.push(t);
+    unique.push(t);
   }
-  for (const t of botResults) {
-    const k = keyOf(t);
-    if (seen.has(k)) continue;
-    seen.add(k);
-    merged.push(t);
+  unique.sort((a, b) => (b.matchScore || 0) - (a.matchScore || 0));
+
+  // When bots ran, keep at least some bot rows in the window even if catalog
+  // flooded the top scores with near-duplicates.
+  let results;
+  if (botResults.length) {
+    const botKeys = new Set(botResults.map(keyOf));
+    const botsRanked = unique.filter((t) => botKeys.has(keyOf(t)) || t.source === "telegram" || t.provider);
+    const catalogRanked = unique.filter((t) => !(botKeys.has(keyOf(t)) || t.source === "telegram" || t.provider));
+    const botSlots = Math.min(botsRanked.length, Math.max(5, Math.floor(limit / 2)));
+    const catalogSlots = Math.max(0, limit - botSlots);
+    results = [...catalogRanked.slice(0, catalogSlots), ...botsRanked.slice(0, botSlots)];
+    results.sort((a, b) => (b.matchScore || 0) - (a.matchScore || 0));
+  } else {
+    results = unique.slice(0, limit);
   }
 
   const source = botResults.length && scoredDeezer.length
@@ -134,7 +145,7 @@ app.get("/api/v1/search", async (req, res, next) => {
   return res.json({
     query: q,
     source,
-    results: merged.slice(0, limit),
+    results,
     fallbackUsed: botResults.length > 0,
     deezerCount: scoredDeezer.length,
     botCount: botResults.length,
